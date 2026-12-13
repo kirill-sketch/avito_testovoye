@@ -11,6 +11,7 @@ os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 
+import joblib
 import numpy as np
 from catboost import CatBoostClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -30,6 +31,7 @@ class Dataset:
 
     def __init__(self, rows):
         self.rows = rows
+        self.spans = []
         self.ids = [r["chat_id"] for r in rows]
         self.vertical = np.array([r["vertical"] for r in rows])
         self.gold = np.array([r.get("target", "NONE") for r in rows])
@@ -41,6 +43,7 @@ class Dataset:
             texts = [clean(m["text"]) for m in messages]
             sides = [m["side"] for m in messages]
             spans = extract(messages, texts)
+            self.spans.append(spans)
             if spans:
                 self.baseline[j] = max(spans, key=lambda s: s.number).raw
             for pos, span in enumerate(spans):
@@ -82,28 +85,6 @@ def report(ds, pred, name):
         print(f"  {v:10} F1={f1:.5f} P={p} T={t} C={c}", flush=True)
 
 
-def text_scores(train, other, folds):
-    # Для каждого диалога обучаем линейную модель без его меток.
-    outputs = []
-    for field in ("local", "around"):
-        tf = TfidfVectorizer(
-            analyzer="char", ngram_range=(2, 5), min_df=4, sublinear_tf=True, dtype=np.float32
-        )
-        x = tf.fit_transform(getattr(train, field))
-        z = tf.transform(getattr(other, field))
-        p = np.zeros(x.shape[0])
-        model = LogisticRegression(C=10, max_iter=200)
-        for fit, hold in folds:
-            model.fit(x[fit], train.y[fit])
-            p[hold] = model.decision_function(x[hold])
-        model.fit(x, train.y)
-        outputs.append((p, model.decision_function(z)))
-    return (
-        np.column_stack([ds.x] + [pair[i] for pair in outputs])
-        for i, ds in enumerate((train, other))
-    )
-
-
 def split(ds, k):
     groups = np.array(ds.ids)[ds.owner]
     return list(GroupKFold(n_splits=k, shuffle=True, random_state=42).split(ds.x, groups=groups))
@@ -115,7 +96,7 @@ def train_model(x, y, seed):
         depth=6,
         learning_rate=0.09,
         l2_leaf_reg=3,
-        thread_count=2,
+        thread_count=1,
         random_seed=seed,
         verbose=False,
         allow_writing_files=False,
@@ -142,47 +123,85 @@ def save(path, ds, pred):
     print(f"{path} — {len(check)} строк", flush=True)
 
 
-SEEDS = (42, 1337)
+SEED = 42
 THRESHOLD = 0.4
 
 
-def predict(train, other, evaluate=False):
-    x, z = text_scores(train, other, split(train, 5))
-    probabilities = []
-    for seed in SEEDS:
-        print(f"CatBoost, seed={seed}", flush=True)
-        model = train_model(x, train.y, seed)
-        probabilities.append(model.predict_proba(z, thread_count=2)[:, 1])
-        if evaluate and len(probabilities) == 1:
-            first, prob = other.best(probabilities[0])
-            report(other, np.where(prob >= THRESHOLD, first, "NONE"), "Один CatBoost")
-    best, conf = other.best(np.mean(probabilities, axis=0))
-    if evaluate:
-        for threshold in (0.35, 0.4, 0.45, 0.5):
-            report(other, np.where(conf >= threshold, best, "NONE"), f"Порог {threshold}")
-    return np.where(conf >= THRESHOLD, best, "NONE")
+def augment(ds, columns):
+    # Убираем малые численные различия до выбора границ разбиений деревьев.
+    return np.column_stack([ds.x, *[np.round(col, 2) for col in columns]]).astype(np.float32)
+
+
+def fit_text(train):
+    """Внутренние разбиения формируют признаки для CatBoost без меток своего чата."""
+    folds = split(train, 5)
+    models, columns = {}, []
+    for field in ("local", "around"):
+        tf = TfidfVectorizer(analyzer="char", ngram_range=(2, 5), min_df=4, sublinear_tf=True)
+        x = tf.fit_transform(getattr(train, field))
+        out = np.empty(x.shape[0])
+        model = LogisticRegression(C=10, max_iter=200)
+        for fit, hold in folds:
+            model.fit(x[fit], train.y[fit])
+            out[hold] = model.decision_function(x[hold])
+        model.fit(x, train.y)
+        models[field] = (tf, model)
+        columns.append(out)
+    return models, augment(train, columns)
+
+
+def transform(models, ds):
+    columns = []
+    for field, (tf, model) in models.items():
+        columns.append(model.decision_function(tf.transform(getattr(ds, field))))
+    return augment(ds, columns)
+
+
+def fit(train):
+    models, x = fit_text(train)
+    return models, train_model(x, train.y, SEED)
+
+
+def probabilities(bundle, ds):
+    if not len(ds.owner):
+        return np.empty(0)
+    models, tree = bundle
+    return tree.predict_proba(transform(models, ds), thread_count=1)[:, 1]
+
+
+def infer(bundle, ds, threshold=THRESHOLD):
+    from decision import decide
+
+    return decide(ds, probabilities(bundle, ds), threshold)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--output", type=Path, default=Path("answer.csv"))
-    parser.add_argument("--validate", action="store_true", help="Оценка на val без чтения test")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--validate", action="store_true", help="Обучение на train, оценка на val")
+    mode.add_argument("--save-model", type=Path, help="Сохранить локальную модель после обучения")
+    mode.add_argument("--predict", type=Path, help="Загрузить свою модель и обработать только test")
     args = parser.parse_args()
-    train = load(args.data / "train.csv")
-    val = load(args.data / "val.csv")
     if args.validate:
-        ds = Dataset(val)
-        report(ds, ds.baseline, "Максимальное числовое значение")
-        covered = len(set(ds.owner[ds.y == 1]))
-        print(f"Точный фрагмент найден для {covered} из {sum(ds.gold != 'NONE')} цен", flush=True)
-        pred = predict(Dataset(train), ds, evaluate=True)
-        report(ds, pred, "Итог на val")
+        ds = Dataset(load(args.data / "val.csv"))
+        report(ds, ds.baseline, "Максимум всех сумм")
+        trained = fit(Dataset(load(args.data / "train.csv")))
+        report(ds, infer(trained, ds), "Одна модель и правила выбора")
+        return
+    if args.predict:
+        bundle = joblib.load(args.predict)
     else:
-        ds = Dataset(load(args.data / "test.csv"))
         print("Обучение на train + val", flush=True)
-        pred = predict(Dataset(train + val), ds)
-        save(args.output, ds, pred)
+        bundle = fit(Dataset(load(args.data / "train.csv") + load(args.data / "val.csv")))
+        if args.save_model:
+            args.save_model.parent.mkdir(parents=True, exist_ok=True)
+            joblib.dump(bundle, args.save_model)
+    ds = Dataset(load(args.data / "test.csv"))
+    pred = infer(bundle, ds)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    save(args.output, ds, pred)
 
 
 if __name__ == "__main__":

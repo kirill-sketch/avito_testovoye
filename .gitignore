@@ -12,3 +12,9 @@ __pycache__/
 .ipynb_checkpoints/
 .ruff_cache/
 .DS_Store
+artifacts/
+*.joblib
+*.npz
+output/
+*.log
+*.json

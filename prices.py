@@ -10,19 +10,71 @@ NUMBER = r"(?:\d{1,5}(?:[ \u00a0\u202f]\d{3}(?!\d)){1,3}|\d+(?:(?:[.,:’']\d+|\
 MILLION = r"(?:млн|миллион(?:а|ов)?|милион|мильон|мил|мл|лям(?:а|ов)?|лимон(?:а|ов)?|кк|м)"
 THOUSAND = r"(?:тысяч[аиуе]?|тыщ[аиу]?|тысч?|тыр|тис|тыч|т|к|k)"
 RUB = r"(?:рублей|рубля|рубль|руб|р|рэ|₽|\$|€|доллар(?:ов|а)?|дирхам)"
-WORD = (
-    r"(?:один|одну|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|"
-    r"одиннадцать|двенадцать|тринадцать|четырнадцать|пятнадцать|шестнадцать|"
-    r"семнадцать|восемнадцать|девятнадцать|двадцать|тридцать|сорок|пятьдесят|"
-    r"шестьдесят|семьдесят|восемьдесят|девяносто|сто|двести|триста|тр[её]хсот|четыреста|"
-    r"пятьсот|шестьсот|семьсот|восемьсот|девятьсот|полтора|полмиллиона|"
-    r"сотку|сотен|полтинник|единичку|десятку|пят[её]рку|тысяч[ауи]|тыщу|миллион|лям|лимон|милион|мильон)"
+_SMALL = dict(
+    enumerate(
+        "ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать".split()
+    )
 )
+AMOUNTS = {name: n for n, name in _SMALL.items()}
+AMOUNTS.update(
+    {
+        w: i * 10
+        for i, w in enumerate(
+            "двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто".split(),
+            2,
+        )
+    }
+)
+AMOUNTS.update(
+    {
+        w: i * 100
+        for i, w in enumerate(
+            "сто двести триста четыреста пятьсот шестьсот семьсот восемьсот девятьсот".split(), 1
+        )
+    }
+)
+AMOUNTS.update(
+    {
+        "одна": 1,
+        "одну": 1,
+        "две": 2,
+        "полтора": 1.5,
+        "полторы": 1.5,
+        "полмиллиона": 500000,
+        "трехсот": 300,
+        "сотку": 100,
+        "полтинник": 50,
+        "единичку": 1,
+        "десятку": 10,
+        "пятерку": 5,
+    }
+)
+SCALES = {
+    "сотен": 100,
+    "сотни": 100,
+    "тысяча": 1000,
+    "тысячу": 1000,
+    "тысячи": 1000,
+    "тысяч": 1000,
+    "тыщу": 1000,
+    "тыщ": 1000,
+    "миллион": 1000000,
+    "миллиона": 1000000,
+    "миллионов": 1000000,
+    "лям": 1000000,
+    "лимон": 1000000,
+    "милион": 1000000,
+    "мильон": 1000000,
+}
+WORD = (
+    "(?:" + "|".join(sorted([*AMOUNTS, *SCALES], key=len, reverse=True)).replace("е", "[её]") + ")"
+)
+
 SPACE = r"[ \u00a0\u202f]*"
 SUFFIX = rf"(?:{SPACE}(?:{MILLION}(?:{SPACE}\d{{2,3}}(?:{SPACE}{THOUSAND})?)?|{THOUSAND})(?![а-яёa-z]{{2,}}))?"
 CURRENCY = rf"(?:{SPACE}(?:\.{SPACE})?{RUB}(?![а-яёa-z]))?"
 PRICE = re.compile(
-    rf"(?:(?>{NUMBER})|(?<!\w)(?:миллион|лям|тысяч(?: за)?) +\d{{1,3}}|(?<!\w){WORD}(?!\w)(?: +{WORD}(?!\w)){{0,4}}){SUFFIX}{CURRENCY}"
+    rf"(?:(?>{NUMBER})|(?<!\w)(?:миллион|лям|тысяч(?: за)?) +\d{{1,3}}|(?<!\w){WORD}(?!\w)(?: +{WORD}(?!\w)){{0,10}}){SUFFIX}{CURRENCY}"
     rf"(?![а-яёa-z0-9])|{NUMBER}",
     re.I,
 )
@@ -38,21 +90,45 @@ def norm(s):
 
 
 def value(raw):
-    """Приблизительное число нужно только для признаков сравнения."""
+    """Числовая оценка для сравнения. Возвращаемый текст всегда берётся из Span.raw."""
+    raw = norm(raw).split("/")[0]
     m = AMOUNT.match(raw)
     if not m:
-        return 0
+        # «тысяч за 15», «миллион 200», «сто пятьдесят тысяч».
+        total = group = 0
+        for word in re.findall(r"[а-я]+|\d+", raw):
+            if word.isdigit():
+                n = int(word) if len(word) < 16 else 0
+                if total >= 1e6 and n < 1000:
+                    return total + n * 1000
+                if total == 1000 and raw.startswith("тысяч "):
+                    return n * 1000
+                group += n
+            elif word in AMOUNTS:
+                group += AMOUNTS[word]
+            elif word in SCALES:
+                total += (group or 1) * SCALES[word]
+                group = 0
+            elif re.fullmatch(THOUSAND, word):
+                total += (group or 1) * 1000
+                group = 0
+            elif re.fullmatch(MILLION, word):
+                total += (group or 1) * 1e6
+                group = 0
+        return total + group
     base = re.sub(r"[\s’']", "", m[0]).replace(",", ".").replace(":", ".")
     if len(base) > 18:
         return 0
-    if base.count(".") > 1 or ("." in base and len(base.split(".")[-1]) == 3):
+    unit = raw[m.end() :].strip()
+    if base.count(".") > 1 or (
+        "." in base and len(base.split(".")[-1]) == 3 and not re.match(MILLION, unit)
+    ):
         base = base.replace(".", "")
     x = float(base)
-    unit = raw[m.end() :].strip()
-    if re.match(MILLION, unit, re.I):
-        tail = re.search(r"\d{3}", unit)
+    if re.match(MILLION, unit):
+        tail = re.search(r"\d{2,3}", unit)
         return x * 1e6 + (int(tail[0]) * 1000 if tail else 0)
-    return x * (1000 if re.match(THOUSAND, unit, re.I) else 1)
+    return x * (1000 if re.match(THOUSAND, unit) else 1)
 
 
 @dataclass(frozen=True)
